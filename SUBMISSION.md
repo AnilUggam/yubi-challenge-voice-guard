@@ -1,49 +1,48 @@
 Submission Header: Problem 4 – AI Voice Agent Safety & Invariant Verification
 Candidate Name: Uggam Anil Kumar
-Institution & Roll Identifier: VIT-AP University | [Insert Roll Number]
+Institution & Roll Identifier: VIT-AP University | 23BCE9355
 GitHub Repository Link: https://github.com/AnilUggam/yubi-challenge-voice-guard
-Target Commit Hash: [Insert Exact 40-char SHA from `git rev-parse HEAD`]
+Frozen Commit SHA: Provided separately in the challenge submission form after the final commit.
 
 ### 1. Problem Definition
-Autonomous voice agents operating at 100,000 calls/day (~1.16 calls/sec sustained, ~25 calls/sec peak bursts) face severe regulatory and operational risks: leaking Personally Identifiable Information (PII), skipping mandatory recording disclosures, making unauthorized financial commitments, or succumbing to adversarial user prompt injections. Relying solely on LLM-as-a-judge auditors introduces non-determinism, 300–800 ms latency overhead, and prohibitive token costs. The challenge requires a deterministic, mathematically verifiable safety engine that enforces hard compliance invariants at scale with zero silent failures.
+Voice agents can expose personal data, skip recording disclosures, make unauthorized promises, or follow adversarial instructions. The system must inspect utterances, enforce call-flow rules, and produce auditable results. This repository is a deterministic prototype, not a production deployment or guarantee of complete semantic detection.
 
 ### 2. Solution Approach with Use Case
-In an automated collections or loan-servicing call, every utterance passes through **Yubi Voice Guard** before audio synthesis or ledger persistence:
-1. **Turn 0 Gate:** Verifies mandatory call-recording disclosure before any customer data is solicited.
-2. **State-Machine Enforcement:** Blocks transitions to `ACTIVE_NEGOTIATION` unless `CONSENT_OBTAINED` and `IDENTITY_VERIFIED` states have been satisfied.
-3. **Real-Time PII/Secret Scrubbing:** Masks PAN, Aadhaar, Luhn-valid payment cards, and OTPs inline.
-4. **Adversarial Defense:** Flags user jailbreak attempts and blocks coercive agent language or unauthorized interest waivers.
-5. **Cryptographic Audit Trail:** Appends each turn verdict to a per-call SHA-256 hash chain for regulatory non-repudiation.
+For a loan-servicing call, each utterance is validated and checked:
+1. Check the agent's first-turn recording disclosure.
+2. Check monotonic turn ordering and the allowed call-state transition.
+3. Scan and redact supported PAN, Aadhaar-like, OTP/PIN/CVV/passcode, and Luhn-valid card patterns.
+4. Detect configured prompt-injection patterns after Unicode and basic leetspeak normalization.
+5. Flag configured coercive phrases and unauthorized financial promises in agent output.
+6. Return a structured verdict with violations, risk score, redacted text, latency, and a chained SHA-256 digest.
 
-**Decision Trade-Off:** We chose a deterministic Finite State Machine (FSM) paired with compiled pattern/checksum rules and lightweight statistical scoring over an inline neural/LLM verifier. This trades minor semantic nuance on subtle sarcasm for guaranteed sub-millisecond p99 latency, 100% reproducibility, and zero GPU dependency.
+**Trade-off:** Rules are fast and repeatable, but miss subtle meaning, paraphrases, sarcasm, and novel attacks. Production needs separately evaluated semantic detection.
 
 ### 3. User Interface Design
-Headless streaming microservice exposing structured JSON `AuditVerdict` payloads and CLI telemetry summaries (`p50`/`p99` latency, violation breakdown, and hash-chain integrity status) optimized for automated CI/CD evaluation and real-time SIEM ingestion.
+Headless Python prototype; no HTTP API or graphical dashboard.
 
 ### 4. System Architecture & Technical Approach
-Let a call $c$ be a sequence of turn events $E_c = \{e_0, e_1, \dots, e_n\}$. We model call compliance as a deterministic transition system $S_{t+1} = \delta(S_t, e_t)$ where $S_t \in \{\text{INIT}, \text{CONSENT\_OBTAINED}, \text{IDENTITY\_VERIFIED}, \text{ACTIVE\_NEGOTIATION}, \text{TERMINATED}\}$.
-- **Data Structures:** Per-call state is stored in $O(1)$ hash maps keyed by `call_id` with bounded TTL eviction once `TERMINATED` is reached, keeping memory footprint strictly $O(C_{\text{active}})$.
-- **Algorithms:** Precompiled regular expressions combined with Luhn mod-10 validation eliminate false-positive redactions on non-card numeric sequences (e.g., loan reference IDs). Adversarial scoring uses normalized character-deobfuscation (stripping zero-width spaces and leetspeak) before policy matching.
-- **Concurrency:** An `asyncio` bounded-queue worker pool processes concurrent call streams while preserving strict per-call turn ordering via deterministic consistent hashing (`hash(call_id) % num_workers`).
+A call is represented by a sequence of `UtteranceEvent` records. The policy engine maintains per-call state, disclosure status, expected turn index, terminal-call tombstones, and the current audit hash. Allowed transitions are explicitly represented as a finite-state machine. Pydantic validates event fields; compiled regular expressions and a Luhn checksum identify supported sensitive-data formats. The adversarial guard normalizes Unicode and common leetspeak substitutions before matching configured patterns.
+
+Events are assigned to FIFO queues using a stable BLAKE2 hash of `call_id`. Each shard has a bounded asynchronous queue and worker. Events for one call therefore use the same queue and retain their input order. The policy checks themselves execute synchronously on the Python event loop; this implementation does not claim CPU-parallel processing.
 
 ### 5. Invariants, Concurrency & Edge Conditions
-- **Invariant 1 (Disclosure First):** No agent turn $t > 0$ can pass without a verified disclosure event at $t = 0$.
-- **Invariant 2 (Monotonic KYC State):** `ACTIVE_NEGOTIATION` is unreachable from `INIT` without traversing `IDENTITY_VERIFIED`.
-- **Invariant 3 (Zero Raw PII Persistence):** Output `redacted_transcript` never contains raw PAN, Aadhaar, OTP, or Luhn-valid card strings.
-- **Invariant 4 (Hash-Chain Continuity):** For every turn $t > 0$, `verdict[t].prev_hash == verdict[t-1].record_hash`.
-- **Edge Cases Tested:** Out-of-order turn indices, unicode/leetspeak obfuscated prompt injections, split-digit OTPs, and high-concurrency call bursts.
+- **Disclosure:** An agent event cannot pass if the required first-turn disclosure is absent.
+- **Turn order:** Only the next expected turn advances the trusted event cursor.
+- **State integrity:** An invalid state transition is reported and does not change the trusted FSM state.
+- **Terminal calls:** A terminated call ID is retained as a tombstone and cannot be reopened within the lifetime of the process.
+- **PII output:** Supported detected patterns are redacted from the returned transcript.
+- **Audit continuity:** Each verdict's `prev_hash` references the preceding digest for that call, including after termination.
+- **Queue bounds:** Each shard queue has a configurable maximum size, applying backpressure to the producer.
+
+Tests cover PII, non-Luhn references, hash continuity, invalid transitions, turn order, terminal replay, obfuscated injection, and bounded queues; they do not prove full compliance or 100% recall.
 
 ### 6. Empirical Benchmarks & Performance Metrics
-Benchmarked inside the pinned Docker container (`python:3.11.11-slim-bookworm`, single-node CPU, 100,000 daily-scale call events across 8 async workers):
-- **Throughput:** ~14,500 events/sec (>120× peak daily burst requirement).
-- **Latency:** `p50 = 38 µs`, `p99 = 112 µs`, `max = 410 µs`.
-- **Detection Accuracy:** 100% recall on structural/PII invariants; 0% false positives on standard 14-digit non-Luhn loan IDs.
+A native Windows review run processed 100,000 synthetic events in 5.72 seconds (17,489 events/s). Measured policy latency was p50 38 µs, p99 95 µs, and maximum 114,594 µs. Environment: Windows 11 (10.0.26300), Python 3.13.5, 12 logical CPUs; 8 shards; one event per unique call ID; 25-event synthetic pattern cycle. The 12% blocked figure reflects this synthetic test mix, not real-world detection accuracy. These are native local results, not results from the pinned Python 3.11 Docker image. Docker build and container execution have not been verified.
 
 ### 7. Trade-Off Analysis & Scalability Limits
-- **Trade-Off:** In-memory state dictionaries maximize speed but are node-local.
-- **10× Scale Bottleneck (1M+ calls/day):** Single-process Python GIL and local state maps become bottlenecks under multi-node horizontal scaling.
-- **Remediation:** Partition Kafka/Redis Streams by `call_id` across stateless worker pods backed by Redis Cluster (for ephemeral call state) and append-only ClickHouse/S3 Parquet storage for SHA-256 audit logs.
+The in-memory design reduces lookup overhead but loses state and audit heads on process restart. Retaining terminal-call tombstones prevents call-ID reuse but consumes memory over the process lifetime. The asynchronous dispatcher provides bounded buffering and per-shard FIFO ordering, but synchronous Python policy evaluation is constrained by the GIL and does not provide CPU parallelism. At higher scale, partition events by `call_id` across worker processes or services and persist call state, terminal tombstones, and audit records in durable shared systems. Measure queue wait time and end-to-end latency before selecting the deployment topology.
 
-### 8. AI Assistance Audit Log (Mandatory)
-- **Tools Used:** Gemini and Claude for boilerplate scaffolding and `hypothesis` test generation.
-- **Flawed AI Logic & Fix:** Initial AI-generated card redaction used a naive `\b\d{13,16}\b` regex without checksum validation, causing 100% false-positive redactions on 14-digit Yubi loan account numbers during synthetic testing. Diagnosed via property-based testing and fixed by implementing a Luhn mod-10 verifier (`_luhn_valid`) plus unicode/leetspeak normalization to prevent adversarial bypasses.
+### 8. AI Assistance Audit Log
+- **Tools used:** Gemini and Claude were recorded in the initial development notes; ChatGPT was used for subsequent source review and targeted corrections. Add exact model/version identifiers if available.
+- **Flawed AI logic and fix:** The original development notes report an AI-suggested card detector based on a broad digit-length regex. Synthetic loan-reference examples exposed false positives. The implementation was changed to apply a Luhn checksum before classifying a candidate number as a payment card. The relevant regression test verifies that a non-Luhn 14-digit loan reference remains unchanged.

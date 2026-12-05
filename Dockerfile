@@ -9,12 +9,13 @@ WORKDIR /app
 
 RUN useradd --create-home --shell /bin/bash appuser
 
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir ".[dev]"
+COPY requirements.lock ./
+RUN python -m pip install --no-cache-dir "pip==24.3.1" \
+    && python -m pip install --no-cache-dir --no-deps -r requirements.lock
 
 COPY src/ ./src/
 COPY tests/ ./tests/
-COPY README.md SUBMISSION.md Makefile ./
+COPY README.md SUBMISSION.md Makefile pyproject.toml ./
 
 RUN chown -R appuser:appuser /app
 USER appuser

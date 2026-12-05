@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "yubi-voice-guard"
 version = "1.0.0"
 description = "Deterministic Safety & Invariant Verification Engine for Autonomous Voice Agents"
-requires-python = ">=3.11,<3.14"
+requires-python = "==3.11.*"
 dependencies = [
     "pydantic==2.10.3",
     "numpy==2.1.3",

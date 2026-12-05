@@ -71,3 +71,26 @@ async def test_sharded_async_auditor_preserves_order() -> None:
     assert all(v.passed for v in verdicts)
     assert verdicts[1].prev_hash == verdicts[0].record_hash
     assert verdicts[2].prev_hash == verdicts[1].record_hash
+
+
+@pytest.mark.asyncio
+async def test_bounded_queue_handles_many_distinct_calls() -> None:
+    auditor = ShardedAsyncAuditor(num_shards=4, queue_maxsize=2)
+    events = [
+        UtteranceEvent(
+            call_id=f"bounded-{i}", turn_index=0, speaker="AGENT",
+            transcript="This call is recorded for quality and compliance.",
+            timestamp_ms=1000 + i, current_state=CallState.CONSENT_OBTAINED,
+        )
+        for i in range(40)
+    ]
+    verdicts = await auditor.process_batch(events)
+    assert len(verdicts) == len(events)
+    assert all(verdict.passed for verdict in verdicts)
+
+
+def test_invalid_auditor_configuration_rejected() -> None:
+    with pytest.raises(ValueError):
+        ShardedAsyncAuditor(num_shards=0)
+    with pytest.raises(ValueError):
+        ShardedAsyncAuditor(queue_maxsize=0)

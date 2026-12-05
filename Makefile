@@ -5,7 +5,7 @@ IMAGE_NAME := yubi-voice-guard:latest
 build:
 	docker build -t $(IMAGE_NAME) .
 
-test:
+test: build
 	docker run --rm $(IMAGE_NAME) pytest -v tests/
 
 run: build

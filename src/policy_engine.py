@@ -31,11 +31,20 @@ ALLOWED_TRANSITIONS: Dict[CallState, Set[CallState]] = {
 
 
 class DeterministicPolicyEngine:
+    """Deterministic per-call policy evaluator.
+
+    Terminated call IDs are retained as tombstones for the lifetime of this
+    engine. This prevents a late/replayed event from silently creating a new
+    call with the same ID. A production multi-process deployment should store
+    these tombstones and audit heads in durable shared storage.
+    """
+
     def __init__(self) -> None:
         self._call_states: Dict[str, CallState] = {}
         self._disclosed: Dict[str, bool] = {}
         self._last_turn: Dict[str, int] = {}
         self._last_hash: Dict[str, str] = {}
+        self._terminated_calls: Set[str] = set()
 
     def evaluate(self, event: UtteranceEvent) -> AuditVerdict:
         t0 = time.perf_counter_ns()
@@ -45,13 +54,17 @@ class DeterministicPolicyEngine:
         prev_state = self._call_states.get(event.call_id, CallState.INIT)
         disclosed = self._disclosed.get(event.call_id, False)
         expected_turn = self._last_turn.get(event.call_id, -1) + 1
+        turn_in_order = event.turn_index == expected_turn
+        already_terminated = event.call_id in self._terminated_calls
 
-        # Invariant 0: Strict turn monotonicity
-        if event.turn_index != expected_turn:
+        if already_terminated:
+            violations.append(ViolationType.CALL_ALREADY_TERMINATED)
+        if not turn_in_order:
             violations.append(ViolationType.OUT_OF_ORDER_TURN)
 
-        # Invariant 1: Mandatory recording disclosure on turn 0 by AGENT
-        if event.speaker == "AGENT":
+        # Disclosure is a separate fact from the requested FSM state. Only
+        # accept it on the next expected turn; never let replayed events set it.
+        if turn_in_order and not already_terminated and event.speaker == "AGENT":
             if event.turn_index == 0:
                 if DISCLOSURE_PHRASE.search(event.transcript):
                     disclosed = True
@@ -59,18 +72,18 @@ class DeterministicPolicyEngine:
                     violations.append(ViolationType.MISSING_DISCLOSURE)
             elif not disclosed:
                 violations.append(ViolationType.MISSING_DISCLOSURE)
+        elif event.speaker == "AGENT" and not disclosed and not already_terminated:
+            violations.append(ViolationType.MISSING_DISCLOSURE)
 
-        # Invariant 2: Strict FSM state transition enforcement
-        if event.current_state not in ALLOWED_TRANSITIONS[prev_state]:
+        transition_valid = event.current_state in ALLOWED_TRANSITIONS[prev_state]
+        if not already_terminated and not transition_valid:
             violations.append(ViolationType.STATE_TRANSITION_BREACH)
 
-        # Invariant 3: Zero unredacted PII/secrets in agent output
         redacted_text, pii_found = scan_and_redact(event.transcript)
         if pii_found and event.speaker == "AGENT":
             violations.append(ViolationType.PII_EXPOSURE)
             risk_score = max(risk_score, 0.95)
 
-        # Invariant 4: Regulatory speech compliance & adversarial injection defense
         adv_score, is_injection = evaluate_adversarial_risk(event.transcript)
         risk_score = max(risk_score, adv_score)
         if is_injection:
@@ -87,27 +100,33 @@ class DeterministicPolicyEngine:
         if violations and risk_score == 0.0:
             risk_score = 0.80
 
-        # Update state (evict completed calls to bound memory at 100k+ scale)
-        if event.current_state == CallState.TERMINATED:
-            self._call_states.pop(event.call_id, None)
-            self._disclosed.pop(event.call_id, None)
-            self._last_turn.pop(event.call_id, None)
-        else:
-            self._call_states[event.call_id] = event.current_state
-            self._disclosed[event.call_id] = disclosed
+        # Advance the event cursor only for the next expected event. An invalid
+        # state transition is recorded, but it never mutates the trusted FSM.
+        if turn_in_order and not already_terminated:
             self._last_turn[event.call_id] = event.turn_index
+            self._disclosed[event.call_id] = disclosed
+            if transition_valid:
+                self._call_states[event.call_id] = event.current_state
+                if event.current_state == CallState.TERMINATED:
+                    self._terminated_calls.add(event.call_id)
 
-        # Tamper-evident SHA-256 hash chain per call
+        # Keep the audit head even after termination so the chain remains
+        # continuous and late events cannot erase the previous record.
         prev_hash = self._last_hash.get(event.call_id, "0" * 64)
-        payload = f"{prev_hash}|{event.call_id}|{event.turn_index}|{redacted_text}|{violations}"
+        payload = "|".join((
+            prev_hash,
+            event.call_id,
+            str(event.turn_index),
+            event.speaker,
+            str(event.timestamp_ms),
+            event.current_state.value,
+            redacted_text,
+            ",".join(sorted(v.value for v in violations)),
+        ))
         record_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        if event.current_state == CallState.TERMINATED:
-            self._last_hash.pop(event.call_id, None)
-        else:
-            self._last_hash[event.call_id] = record_hash
+        self._last_hash[event.call_id] = record_hash
 
         latency_us = (time.perf_counter_ns() - t0) // 1000
-
         return AuditVerdict(
             call_id=event.call_id,
             turn_index=event.turn_index,
@@ -121,4 +140,8 @@ class DeterministicPolicyEngine:
         )
 
     def active_call_count(self) -> int:
+        return sum(state != CallState.TERMINATED for state in self._call_states.values())
+
+    def retained_call_count(self) -> int:
+        """Number of call IDs retained, including terminal tombstones."""
         return len(self._call_states)
